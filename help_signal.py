@@ -2,8 +2,8 @@
 
 손바닥 펴기 -> 엄지 접기 -> 네 손가락으로 감싸기 순서를 감지합니다.
 
-  python3 help_signal.py              # USB 캠 + 모니터
-  python3 help_signal.py --csi        # CSI 캠 (GStreamer 지원 OpenCV 필요)
+  python3 help_signal.py              # Jetson CSI 캠 (수업 파이프라인)
+  python3 help_signal.py --source 0   # USB 캠
   python3 help_signal.py --web        # 같은 와이파이의 브라우저에서도 보기
   python3 help_signal.py --web --no-window   # 모니터 없이 실행
 
@@ -193,12 +193,17 @@ text-align:center}img{width:100%;max-width:960px}</style>
 
 # ---------------- 5. 카메라와 메인 루프 ----------------
 def open_camera(args):
-    if args.csi:
+    if args.csi or args.source is None:
         pipeline = (
-            "nvarguscamerasrc ! video/x-raw(memory:NVMM),width=1280,height=720,"
-            "framerate=30/1 ! nvvidconv ! "
-            f"video/x-raw,width={args.width},height={args.height},format=BGRx ! "
-            "videoconvert ! video/x-raw,format=BGR ! appsink drop=1 max-buffers=1")
+            "nvarguscamerasrc sensor-id=0 ! "
+            "video/x-raw(memory:NVMM), width=1280, height=720, framerate=30/1 ! "
+            "nvvidconv ! "
+            "video/x-raw, format=BGRx ! "
+            "videoconvert ! "
+            "video/x-raw, format=BGR ! "
+            "queue leaky=downstream max-size-buffers=1 ! "
+            "appsink drop=true max-buffers=1 sync=false"
+        )
         return cv2.VideoCapture(pipeline, cv2.CAP_GSTREAMER)
     if not args.source.isdigit():
         return cv2.VideoCapture(args.source)       # 테스트용 영상 파일
@@ -217,8 +222,8 @@ def put_text(frame, text, pos, color, scale=0.7):
 
 def main():
     ap = argparse.ArgumentParser(description="무언의 구조 신호 감지기")
-    ap.add_argument("--source", default="0", help="USB 캠 번호 또는 영상 파일")
-    ap.add_argument("--csi", action="store_true", help="CSI 캠 사용")
+    ap.add_argument("--source", help="USB 캠 번호 또는 영상 파일 (없으면 CSI 캠)")
+    ap.add_argument("--csi", action="store_true", help="CSI 캠 사용 (기본값)")
     ap.add_argument("--width", type=int, default=640)
     ap.add_argument("--height", type=int, default=480)
     ap.add_argument("--web", action="store_true", help="웹 관제 화면 켜기")
