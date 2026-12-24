@@ -1,4 +1,4 @@
-"""무언의 구조 신호 감지기 (Jetson + 카메라 + MediaPipe Hands)
+"""무언의 구조 신호 감지기 (Jetson + 카메라 + MediaPipe HandLandmarker)
 
 손바닥 펴기 -> 엄지 접기 -> 네 손가락으로 감싸기 순서를 감지합니다.
 
@@ -14,11 +14,13 @@ import csv
 import math
 import threading
 import time
+import urllib.request
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import cv2
+import numpy as np
 
 # ---------------- 튜닝 값 ----------------
 HOLD_SEC = 0.15        # 각 동작을 이 시간 이상 유지해야 인정
@@ -28,6 +30,23 @@ ALERT_SHOW_SEC = 5.0   # 경고 화면 표시 시간
 LOST_SEC = 0.5         # 손이 이 시간 이상 안 보이면 초기화
 THUMB_IN = 0.20        # 이 값보다 크면 엄지가 손바닥 안쪽
 THUMB_OUT = 0.05       # 이 값보다 작으면 엄지가 바깥쪽
+
+# ---------------- 수업 코드(M. MediaPipe) 설정 ----------------
+MODEL = Path("src/models/MediaPipe/hand_landmarker.task")
+MODEL_URL = ("https://storage.googleapis.com/mediapipe-models/hand_landmarker/"
+             "hand_landmarker/float16/latest/hand_landmarker.task")
+
+finger_tips = (4, 8, 12, 16, 20)  # 손가락 끝 landmark의 index
+angle_threshold = 160             # 손가락 펼쳐짐 여부 판단 각도 임계값
+
+# 각 손가락의 각도를 계산할 landmark index
+finger_angle_points = (
+    (1, 2, 3),      # 엄지: 2번 중심
+    (5, 6, 7),      # 검지: 6번 중심
+    (9, 10, 11),    # 중지: 10번 중심
+    (13, 14, 15),   # 약지: 14번 중심
+    (17, 18, 19),   # 소지: 18번 중심
+)
 
 OPEN, TUCK, FIST, OTHER = "OPEN", "TUCK", "FIST", "OTHER"
 
@@ -215,6 +234,63 @@ def open_camera(args):
     return cap
 
 
+def find_model():
+    """수업에서 받은 모델을 찾고, 없으면 수업과 같은 주소에서 내려받는다."""
+    here = Path(__file__).resolve().parent
+    for path in (MODEL, here / MODEL, here.parent / "SCHU-Vision-LLM" / MODEL):
+        if path.is_file():
+            return path
+    path = here / MODEL
+    print(f"손 인식 모델을 내려받습니다: {path}", flush=True)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_suffix(".part")
+    urllib.request.urlretrieve(MODEL_URL, temp)
+    temp.replace(path)
+    return path
+
+
+def calculate_angle(p1, p2, p3):
+    """중간 점(p2) 기준으로 각도를 계산한다. (수업 코드)"""
+    vector1 = np.array([p1.x - p2.x, p1.y - p2.y, p1.z - p2.z])
+    vector2 = np.array([p3.x - p2.x, p3.y - p2.y, p3.z - p2.z])
+    magnitude1 = np.linalg.norm(vector1)
+    magnitude2 = np.linalg.norm(vector2)
+    if magnitude1 == 0 or magnitude2 == 0:
+        return 0.0
+    cosine = np.dot(vector1, vector2) / (magnitude1 * magnitude2)
+    return np.degrees(np.arccos(np.clip(cosine, -1.0, 1.0)))
+
+
+def draw_hands(frame, result, connections):
+    """손 개수, 펼친 손가락 개수, 왼손/오른손, 관절을 그린다. (수업 코드)"""
+    h, w = frame.shape[:2]
+    font, yellow = cv2.FONT_HERSHEY_SIMPLEX, (0, 255, 255)
+
+    total_finger_count = 0
+    for hand in result.hand_landmarks:
+        for i1, i2, i3 in finger_angle_points:
+            if calculate_angle(hand[i1], hand[i2], hand[i3]) >= angle_threshold:
+                total_finger_count += 1
+
+    cv2.putText(frame, f"Hands: {len(result.hand_landmarks)}", (20, 35), font, 0.8, yellow, 2)
+    cv2.putText(frame, f"Fingers: {total_finger_count}", (20, 70), font, 0.8, yellow, 2)
+
+    # 반전된 화면을 기준으로 왼손과 오른손 정보 변경
+    labels = ["Left" if handedness[0].category_name == "Right" else "Right"
+              for handedness in result.handedness]
+    text = " / ".join(labels)
+    text_x = w - cv2.getTextSize(text, font, 0.8, 2)[0][0] - 20
+    cv2.putText(frame, text, (text_x, 35), font, 0.8, yellow, 2)
+
+    for hand in result.hand_landmarks:
+        points = [(int(p.x * w), int(p.y * h)) for p in hand]
+        for c in connections:
+            cv2.line(frame, points[c.start], points[c.end], (0, 255, 0), 2)
+        for i, point in enumerate(points):
+            color = (0, 0, 255) if i in finger_tips else (255, 0, 0)
+            cv2.circle(frame, point, 6 if i in finger_tips else 4, color, -1)
+
+
 def put_text(frame, text, pos, color, scale=0.7):
     cv2.putText(frame, text, pos, cv2.FONT_HERSHEY_SIMPLEX, scale, (0, 0, 0), 5)
     cv2.putText(frame, text, pos, cv2.FONT_HERSHEY_SIMPLEX, scale, color, 2)
@@ -233,7 +309,12 @@ def main():
     args = ap.parse_args()
 
     import mediapipe as mp
-    mp_hands, mp_draw = mp.solutions.hands, mp.solutions.drawing_utils
+    from mediapipe.tasks import python
+    from mediapipe.tasks.python import vision
+
+    base_option = python.BaseOptions(model_asset_path=str(find_model()))
+    options = vision.HandLandmarkerOptions(base_options=base_option, num_hands=2)
+    connections = vision.HandLandmarksConnections.HAND_CONNECTIONS
 
     cap = open_camera(args)
     if not cap.isOpened():
@@ -245,9 +326,7 @@ def main():
     fps, prev = 0.0, time.monotonic()
 
     try:
-        with mp_hands.Hands(max_num_hands=2, model_complexity=0,
-                            min_detection_confidence=0.6,
-                            min_tracking_confidence=0.5) as hands:
+        with vision.HandLandmarker.create_from_options(options) as hand_detector:
             while True:
                 ok, frame = cap.read()
                 if not ok:
@@ -255,28 +334,34 @@ def main():
                     break
                 now = time.monotonic()
                 h, w = frame.shape[:2]
-                result = hands.process(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
-                found = result.multi_hand_landmarks or []
-                points = [[(m.x * w, m.y * h) for m in hand.landmark]
-                          for hand in found]
+
+                # 이미지 반전 및 RGB로 색공간 변환 (수업 코드와 동일)
+                frame = cv2.flip(frame, 0)
+                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+
+                # 프레임 내 손 탐지
+                mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+                result = hand_detector.detect(mp_image)
+                points = [[(p.x * w, p.y * h) for p in hand]
+                          for hand in result.hand_landmarks]
                 states = tracks.update(points, now, max_dist=w * 0.25)
 
                 if any(s[2] for s in states) and now - last_alert > COOLDOWN_SEC:
                     last_alert = now
                     save_event(frame, args.out)     # 글자를 그리기 전 원본 저장
 
-                for hand, pts, (pose, stage, _) in zip(found, points, states):
-                    mp_draw.draw_landmarks(frame, hand, mp_hands.HAND_CONNECTIONS)
+                draw_hands(frame, result, connections)
+                for pts, (pose, stage, _) in zip(points, states):
                     put_text(frame, f"{pose}  step {stage}/3",
                              (int(pts[0][0]) - 60, min(int(pts[0][1]) + 30, h - 10)),
                              (0, 255, 255))
 
                 fps = 0.9 * fps + 0.1 / max(now - prev, 1e-6)
                 prev = now
-                put_text(frame, f"FPS {fps:.1f}", (10, 30), (0, 255, 0))
+                put_text(frame, f"FPS {fps:.1f}", (20, 105), (0, 255, 0))
                 if now - last_alert < ALERT_SHOW_SEC:
                     cv2.rectangle(frame, (0, 0), (w - 1, h - 1), (0, 0, 255), 16)
-                    put_text(frame, "HELP SIGNAL DETECTED", (30, 80), (0, 0, 255), 1.1)
+                    put_text(frame, "HELP SIGNAL DETECTED", (30, 155), (0, 0, 255), 1.1)
 
                 if web:
                     web.show(frame)
